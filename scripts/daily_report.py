@@ -25,7 +25,7 @@
   python scripts/daily_report.py --no-llm       # 只出数据版，调试用
 研究与学习辅助，非投资建议。
 """
-import os, sys, json, re, argparse, glob, datetime, statistics, urllib.request, urllib.error
+import os, sys, json, re, argparse, glob, datetime, statistics, itertools, urllib.request, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -517,7 +517,8 @@ def compose(mode, materials, feedback=None):
         "1) 只能使用材料中出现的数字和事实，禁止编造点位、涨跌幅、公司业绩、目标价。材料没给的数字一律不写。\n"
         "2) 引用郑希原话只能来自材料给出的片段，不得改写、不得扩写、不得把推演说成他说的。\n"
         "3) 每段都要落到具体环节或具体标的，不写'市场情绪谨慎'这类空话。\n"
-        "4) 禁止做单位或汇率换算（例如把'2亿美元'折成人民币），材料里没有的数字不要自己算出来。\n"
+        "4) 禁止做任何计算：不做单位或汇率换算，不算点差（如'站上MA5 X.XX点'），"
+        "不算涨跌幅差值。材料里给的数字直接引用，没给的一律不写——自己算就会算错。\n"
         "5) 页面已单独标注 A 股 ETF 与美股的时差，正文不要再去解释这件事。\n"
         "6) 判断价格与均线的关系只比数值大小：价格低于某条均线就写'跌破'，高于才写'站上'，"
         "不要用'逼近''接近'这类模糊说法。\n"
@@ -680,11 +681,36 @@ def validate(seg, materials, keys=None):
     if view and not any(w in view for w in DECLARE_WORDS):
         hard.append("【推演】没有声明这是按其方法的推演，会被误读成他本人的观点")
 
-    # 4) 疑似自造数字（软警告：可能是模型自行推算，不拦截发送）
+    # 4) 自造数字检查
+    # 带小数且材料里没有 → hard（大概率是模型自算的差值/百分比，会算错，如 0.63 点实为 4.63）
+    #   但若是材料中两个数值的合法差值（如"跌破MA20 1126.72点"）则放行
+    # 纯整数 → soft（可能是取整表述，如 4100/101，误伤风险仍在）
     allowed = _nums(json.dumps(materials, ensure_ascii=False) + datetime.date.today().isoformat())
     extra = sorted(n for n in _nums(body) if len(n.replace(".", "")) >= 3 and n not in allowed)
     if extra:
-        soft.append(f"以下数字材料里没有，可能是模型自己算的：{'、'.join(extra[:8])}")
+        raw_vals = []
+        for m in re.findall(r"\d+(?:\.\d+)?", json.dumps(materials, ensure_ascii=False)):
+            try:
+                raw_vals.append(float(m))
+            except ValueError:
+                continue
+        raw_vals = raw_vals[:200]
+        diffs = ({abs(a - b) for a, b in itertools.combinations(raw_vals, 2)}
+                 if len(raw_vals) >= 2 else set())
+        hard_nums, soft_nums = [], []
+        for n in extra:
+            if "." in n and diffs:
+                v = float(n)
+                if v >= 0.01 and any(abs(d - v) <= max(v * 0.02, 0.01) for d in diffs):
+                    continue  # 是材料数值的合法差值（算对了），放行
+                hard_nums.append(n)
+            else:
+                soft_nums.append(n)
+        if hard_nums:
+            hard.append(f"以下小数材料里没有、也不是材料数值的差值，疑似自己算错了：{'、'.join(hard_nums[:8])}。"
+                        "禁止计算点差、百分比等派生数字，材料里没有的直接不写")
+        if soft_nums:
+            soft.append(f"以下整数材料里没有（可能是取整表述）：{'、'.join(soft_nums[:8])}")
 
     # 5) 资金流断言：材料里没有资金流数据，写了就是无依据的编造
     hit = [w for w in FUNDFLOW_WORDS if w in body]
